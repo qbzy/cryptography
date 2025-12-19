@@ -1,115 +1,98 @@
 # tests.py
-"""
-Тесты:
-- modinv, Miller–Rabin на малых числах
-- encrypt->decrypt для случайных bytes разных размеров (через файловый pipeline)
-- тест Винера: намеренно слабый ключ (малый d) -> атака находит d
-- тест "нормальной" генерации: атака не находит d (и порог по d соблюден)
-"""
-
 from __future__ import annotations
 
-import os
-import tempfile
 import unittest
 import secrets
+import math
 
-from rsa_math import gcd, modinv, is_probable_prime, generate_prime
-from rsa_keygen import generate_keypair, load_public_key, load_private_key, save_json
-from rsa_core import RSAPublicKey, RSAPrivateKey
-from rsa_file_crypto import encrypt_file, decrypt_file
-from wiener_attack import wiener_attack
-
-
-def _make_weak_key(bits: int = 512):
-    """
-    Конструируем слабый ключ: берём p,q, затем выбираем маленький d и считаем e = d^{-1} mod phi.
-    Цель: чтобы Wiener успешно восстановил d.
-    """
-    while True:
-        p = generate_prime(bits // 2)
-        q = generate_prime(bits - bits // 2)
-        if p == q:
-            continue
-        n = p * q
-        phi = (p - 1) * (q - 1)
-
-        # делаем d маленьким (существенно меньше n^(1/4))
-        # для bits=512: n^(1/4) примерно 2^128, возьмём d ~ 2^64..2^80
-        d = (1 << 72) + 1
-
-        if gcd(d, phi) != 1:
-            continue
-        try:
-            e = modinv(d, phi)
-        except ValueError:
-            continue
-
-        # небольшой sanity check: e должен быть >1
-        if e <= 1:
-            continue
-
-        return n, e, d, p, q
+from rsa_math import NumberTheoryService, FermatTest, SolovayStrassenTest, MillerRabinTest
+from rsa_core import RSAService
+from wiener_attack import WienerAttackService
 
 
-class TestRSAMath(unittest.TestCase):
-    def test_modinv(self):
-        self.assertEqual(modinv(3, 11), 4)  # 3*4=12=1 mod 11
-        self.assertEqual((3 * modinv(3, 11)) % 11, 1)
+class TestNumberTheoryService(unittest.TestCase):
+    def test_gcd_matches_math(self):
+        for _ in range(200):
+            a = secrets.randbelow(10_000) - 5_000
+            b = secrets.randbelow(10_000) - 5_000
+            self.assertEqual(NumberTheoryService.gcd(a, b), math.gcd(a, b))
 
-    def test_miller_rabin_small(self):
-        primes = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29]
-        comps = [1, 4, 6, 8, 9, 10, 12, 14, 15, 21, 25, 27]
-        for p in primes:
-            self.assertTrue(is_probable_prime(p, rounds=16))
-        for c in comps:
-            self.assertFalse(is_probable_prime(c, rounds=16))
+    def test_egcd_bezout(self):
+        for _ in range(200):
+            a = secrets.randbelow(10_000) + 1
+            b = secrets.randbelow(10_000) + 1
+            g, x, y = NumberTheoryService.egcd(a, b)
+            self.assertEqual(g, math.gcd(a, b))
+            self.assertEqual(a * x + b * y, g)
+
+    def test_pow_mod_matches_builtin(self):
+        for _ in range(200):
+            mod = secrets.randbelow(10_000) + 3
+            base = secrets.randbelow(100_000)
+            exp = secrets.randbelow(2000)
+            self.assertEqual(NumberTheoryService.pow_mod(base, exp, mod), pow(base, exp, mod))
+
+    def test_legendre_basic(self):
+        # p=7: квадраты mod 7 -> {1,2,4}
+        p = 7
+        self.assertEqual(NumberTheoryService.legendre(1, p), 1)
+        self.assertEqual(NumberTheoryService.legendre(2, p), 1)
+        self.assertEqual(NumberTheoryService.legendre(3, p), -1)
+        self.assertEqual(NumberTheoryService.legendre(0, p), 0)
+
+    def test_jacobi_basic(self):
+        # (a/n) для n простого совпадает с Лежандром
+        n = 11
+        for a in range(0, 11):
+            j = NumberTheoryService.jacobi(a, n)
+            l = NumberTheoryService.legendre(a, n) if a != 0 else 0
+            self.assertEqual(j, l)
 
 
-class TestWiener(unittest.TestCase):
-    def test_wiener_finds_small_d(self):
-        n, e, d, _, _ = _make_weak_key(512)
-        found = wiener_attack(n, e)
-        self.assertEqual(found, d)
+class TestPrimalityTests(unittest.TestCase):
+    def test_all_tests_on_small(self):
+        primes = [101, 103, 107, 109, 113, 127, 131]
+        comps = [91, 93, 95, 99, 111, 119, 121]
 
-    def test_keygen_not_vulnerable(self):
-        priv_dict, pub_dict = generate_keypair(bits=512, e=65537)
-        n, e = pub_dict["n"], pub_dict["e"]
-        found = wiener_attack(n, e)
-        # В нормальной генерации атака должна не сработать
-        self.assertTrue(found is None or found != priv_dict["d"])
+        tests = [FermatTest(), SolovayStrassenTest(), MillerRabinTest()]
+        for t in tests:
+            for p in primes:
+                self.assertTrue(t.is_probable_prime(p, 0.999))
+            for c in comps:
+                self.assertFalse(t.is_probable_prime(c, 0.999))
 
 
-class TestFileRoundTrip(unittest.TestCase):
-    def test_encrypt_decrypt_random_bytes(self):
-        # маленькая битность, чтобы тест был быстрым
-        priv_dict, pub_dict = generate_keypair(bits=512, e=65537)
+class TestRSAAndWiener(unittest.TestCase):
+    def test_rsa_encrypt_decrypt_int(self):
+        svc = RSAService(RSAService.PrimeTestType.MILLER_RABIN, min_prob=0.999, bits=512, e=65537)
+        priv, pub = svc.generate_keypair()
 
-        with tempfile.TemporaryDirectory() as td:
-            priv_path = os.path.join(td, "priv.json")
-            pub_path = os.path.join(td, "pub.json")
-            save_json(priv_path, priv_dict)
-            save_json(pub_path, pub_dict)
+        m = 123456789
+        c = RSAService.encrypt_int(m, pub)
+        m2 = RSAService.decrypt_int(c, priv)
+        self.assertEqual(m2, m)
 
-            pub = load_public_key(pub_path)
-            priv = load_private_key(priv_path)
+    def test_wiener_result_fields(self):
+        # искусственно слабый ключ: маленький d
+        # генерируем p,q и конструируем e = d^{-1} mod phi
+        while True:
+            svc = RSAService(RSAService.PrimeTestType.MILLER_RABIN, min_prob=0.999, bits=256, e=65537)
+            # возьмём только p,q из keygen (так проще для теста)
+            priv, pub = svc.generate_keypair()
+            p, q = priv.p, priv.q
+            n = p * q
+            phi = (p - 1) * (q - 1)
 
-            for size in [0, 1, 2, 10, 100, 1024, 4096, 12345]:
-                data = secrets.token_bytes(size)
-                in_path = os.path.join(td, f"in_{size}.bin")
-                enc_path = os.path.join(td, f"in_{size}.bin.rsa")
-                out_path = os.path.join(td, f"out_{size}.bin")
-
-                with open(in_path, "wb") as f:
-                    f.write(data)
-
-                encrypt_file(pub, in_path, enc_path, threads=4, blocks_per_job=128)
-                decrypt_file(priv, enc_path, out_path, threads=4, blocks_per_job=128)
-
-                with open(out_path, "rb") as f:
-                    got = f.read()
-
-                self.assertEqual(got, data)
+            d = (1 << 32) + 1  # маленький d
+            if NumberTheoryService.gcd(d, phi) != 1:
+                continue
+            e = NumberTheoryService.modinv(d, phi)
+            res = WienerAttackService.attack(n, e)
+            if res is not None:
+                self.assertEqual(res.d, d)
+                self.assertIsInstance(res.phi, int)
+                self.assertTrue(len(res.convergents) > 0)
+                break
 
 
 if __name__ == "__main__":

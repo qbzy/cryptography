@@ -1,103 +1,96 @@
 # cli.py
-"""
-CLI интерфейс:
-
-gen-keys --bits 2048 --out private.json --pub public.json
-encrypt --pub public.json --in file.bin --out file.bin.rsa --threads 8
-decrypt --priv private.json --in file.bin.rsa --out file.bin --threads 8
-wiener --n <...> --e <...>
-
-Запуск:
-  cd rsa_project
-  python cli.py gen-keys ...
-"""
-
 from __future__ import annotations
 
 import argparse
-import sys
+import asyncio
 
-from rsa_keygen import generate_keypair, save_json, load_public_key, load_private_key
+from rsa_core import RSAService
+from rsa_keygen import save_json, public_to_dict, private_to_dict, load_public_key, load_private_key
 from rsa_file_crypto import encrypt_file, decrypt_file
-from wiener_attack import wiener_attack
+from wiener_attack import WienerAttackService
 
 
-def _parse_int(s: str) -> int:
-    # int(x,0) поддерживает 0x..., 0b..., 0o..., либо decimal
-    return int(s, 0)
-
-
-def cmd_gen_keys(args: argparse.Namespace) -> int:
-    priv, pub = generate_keypair(bits=args.bits, e=args.e)
-    save_json(args.out, priv)
-    save_json(args.pub, pub)
-    print(f"Private key saved to: {args.out}")
-    print(f"Public  key saved to: {args.pub}")
+def cmd_gen_keys(args):
+    svc = RSAService(
+        prime_test_type=RSAService.PrimeTestType(args.prime_test),
+        min_prob=args.min_prob,
+        bits=args.bits,
+        e=args.e,
+    )
+    priv, pub = svc.generate_keypair()
+    save_json(args.out, private_to_dict(priv, args.bits))
+    save_json(args.pub, public_to_dict(pub, args.bits))
+    print(f"Private key saved: {args.out}")
+    print(f"Public  key saved: {args.pub}")
     return 0
 
 
-def cmd_encrypt(args: argparse.Namespace) -> int:
+def cmd_encrypt(args):
     pub = load_public_key(args.pub)
-    encrypt_file(pub, args.infile, args.outfile, threads=args.threads, blocks_per_job=args.blocks_per_job)
+    asyncio.run(encrypt_file(pub, args.infile, args.outfile, threads=args.threads, blocks_per_job=args.blocks_per_job))
     print(f"Encrypted to: {args.outfile}")
     return 0
 
 
-def cmd_decrypt(args: argparse.Namespace) -> int:
+def cmd_decrypt(args):
     priv = load_private_key(args.priv)
-    decrypt_file(priv, args.infile, args.outfile, threads=args.threads, blocks_per_job=args.blocks_per_job)
+    asyncio.run(decrypt_file(priv, args.infile, args.outfile, threads=args.threads, blocks_per_job=args.blocks_per_job))
     print(f"Decrypted to: {args.outfile}")
     return 0
 
 
-def cmd_wiener(args: argparse.Namespace) -> int:
-    n = _parse_int(args.n)
-    e = _parse_int(args.e)
-    d = wiener_attack(n, e)
-    if d is None:
-        print("Wiener attack: d not found (likely not vulnerable to Wiener)")
+def cmd_wiener(args):
+    n = int(args.n, 0)
+    e = int(args.e, 0)
+    res = WienerAttackService.attack(n, e)
+    if res is None:
+        print("Wiener: not vulnerable (d not found)")
         return 1
-    print("Wiener attack: FOUND d")
-    print(f"d = {d}")
+    print("Wiener: VULNERABLE")
+    print(f"d   = {res.d}")
+    print(f"phi = {res.phi}")
+    print(f"convergents computed: {len(res.convergents)}")
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="rsa_project", description="Educational RSA implementation (stdlib-only).")
+def build_parser():
+    p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    g = sub.add_parser("gen-keys", help="Generate RSA keypair")
-    g.add_argument("--bits", type=int, default=2048, help="Modulus size in bits (default: 2048)")
-    g.add_argument("--e", type=int, default=65537, help="Public exponent (default: 65537)")
-    g.add_argument("--out", required=True, help="Private key JSON output path")
-    g.add_argument("--pub", required=True, help="Public key JSON output path")
+    g = sub.add_parser("gen-keys")
+    g.add_argument("--bits", type=int, default=2048)
+    g.add_argument("--e", type=int, default=65537)
+    g.add_argument("--min-prob", type=float, default=0.999999)
+    g.add_argument("--prime-test", choices=[t.value for t in RSAService.PrimeTestType], default="miller_rabin")
+    g.add_argument("--out", required=True)
+    g.add_argument("--pub", required=True)
     g.set_defaults(func=cmd_gen_keys)
 
-    enc = sub.add_parser("encrypt", help="Encrypt file with public key")
-    enc.add_argument("--pub", required=True, help="Public key JSON")
-    enc.add_argument("--in", dest="infile", required=True, help="Input file")
-    enc.add_argument("--out", dest="outfile", required=True, help="Output file")
-    enc.add_argument("--threads", type=int, default=8, help="Worker threads")
-    enc.add_argument("--blocks-per-job", type=int, default=256, help="Batch size (blocks per worker job)")
+    enc = sub.add_parser("encrypt")
+    enc.add_argument("--pub", required=True)
+    enc.add_argument("--in", dest="infile", required=True)
+    enc.add_argument("--out", dest="outfile", required=True)
+    enc.add_argument("--threads", type=int, default=8)
+    enc.add_argument("--blocks-per-job", type=int, default=256)
     enc.set_defaults(func=cmd_encrypt)
 
-    dec = sub.add_parser("decrypt", help="Decrypt file with private key")
-    dec.add_argument("--priv", required=True, help="Private key JSON")
-    dec.add_argument("--in", dest="infile", required=True, help="Input file")
-    dec.add_argument("--out", dest="outfile", required=True, help="Output file")
-    dec.add_argument("--threads", type=int, default=8, help="Worker threads")
-    dec.add_argument("--blocks-per-job", type=int, default=256, help="Batch size (blocks per worker job)")
+    dec = sub.add_parser("decrypt")
+    dec.add_argument("--priv", required=True)
+    dec.add_argument("--in", dest="infile", required=True)
+    dec.add_argument("--out", dest="outfile", required=True)
+    dec.add_argument("--threads", type=int, default=8)
+    dec.add_argument("--blocks-per-job", type=int, default=256)
     dec.set_defaults(func=cmd_decrypt)
 
-    w = sub.add_parser("wiener", help="Try Wiener attack on (n,e)")
-    w.add_argument("--n", required=True, help="Modulus n (decimal or 0x...)")
-    w.add_argument("--e", required=True, help="Public exponent e (decimal or 0x...)")
+    w = sub.add_parser("wiener")
+    w.add_argument("--n", required=True, help="decimal or 0x...")
+    w.add_argument("--e", required=True, help="decimal or 0x...")
     w.set_defaults(func=cmd_wiener)
 
     return p
 
 
-def main(argv=None) -> int:
+def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     return args.func(args)
